@@ -1,796 +1,851 @@
-
 import streamlit as st
-import requests
 import sqlite3
+import requests
 import re
-import csv
-import io
-import hashlib
-import base64
+import json
 from datetime import datetime
 from urllib.parse import urlparse
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import Pipeline
 
-# ---------------- CONFIG ----------------
+# =========================================================
+# CONFIGURATION
+# =========================================================
+
 st.set_page_config(
     page_title="SCAMGUARD AI",
     page_icon="🛡️",
     layout="wide"
 )
 
-# ---------------- STYLE ----------------
-st.markdown("""
-<style>
-.stApp {
-    background: #07111f;
-    color: #ffffff;
-}
-[data-testid="stSidebar"] {
-    background: #101b2d;
-}
-h1, h2, h3, h4, p, label, span, div {
-    color: inherit;
-}
-.stMarkdown, .stMarkdown p, .stMarkdown li {
-    color: #f1f5f9;
-}
-input, textarea {
-    color: #ffffff !important;
-}
-div[data-testid="stMetric"] {
-    background: #142238;
-    border: 1px solid #334155;
-    padding: 16px;
-    border-radius: 12px;
-}
-div[data-testid="stMetricLabel"] {
-    color: #cbd5e1 !important;
-}
-div[data-testid="stMetricValue"] {
-    color: #ffffff !important;
-}
-.stTextArea textarea {
-    background: #132238 !important;
-    color: white !important;
-    border: 1px solid #64748b !important;
-}
-.stTextInput input {
-    background: #132238 !important;
-    color: white !important;
-}
-.stButton button {
-    background: #2563eb;
-    color: white !important;
-    border-radius: 10px;
-    border: none;
-    padding: 10px 20px;
-}
-.stButton button:hover {
-    background: #1d4ed8;
-    color: white !important;
-}
-.scam-card {
-    background: #132238;
-    border: 1px solid #334155;
-    border-radius: 15px;
-    padding: 20px;
-    margin-bottom: 15px;
-}
-.vt-card {
-    padding: 22px 15px;
-    border-radius: 14px;
-    text-align: center;
-    margin: 5px;
-    min-height: 125px;
-}
-.vt-card h2 {
-    font-size: 36px;
-    margin: 0;
-    color: white !important;
-}
-.vt-card p {
-    font-size: 17px;
-    font-weight: bold;
-    color: white !important;
-}
-.red-card {
-    background: #7f1d1d;
-    border: 2px solid #ef4444;
-}
-.orange-card {
-    background: #7c2d12;
-    border: 2px solid #fb923c;
-}
-.green-card {
-    background: #14532d;
-    border: 2px solid #4ade80;
-}
-.blue-card {
-    background: #1e3a8a;
-    border: 2px solid #60a5fa;
-}
-.gray-card {
-    background: #334155;
-    border: 2px solid #94a3b8;
-}
-.result-box {
-    background: #132238;
-    border: 1px solid #475569;
-    padding: 20px;
-    border-radius: 15px;
-}
-small, .stCaption {
-    color: #cbd5e1 !important;
-}
-hr {
-    border-color: #334155;
-}
-</style>
-""", unsafe_allow_html=True)
+DB_FILE = "scam_history.db"
 
-# ---------------- DATABASE ----------------
-DB = "scam_history.db"
 
-def init_db():
-    conn = sqlite3.connect(DB)
-    conn.execute("""
+# =========================================================
+# DATABASE
+# =========================================================
+
+def get_connection():
+    return sqlite3.connect(DB_FILE, timeout=10)
+
+
+def initialize_database():
+    conn = get_connection()
+    cur = conn.cursor()
+
+    cur.execute("""
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             timestamp TEXT,
             input_text TEXT,
             result TEXT,
-            risk_score INTEGER,
+            risk TEXT,
             input_type TEXT
         )
     """)
+
+    conn.commit()
+
+    # Automatically add missing columns if an old database exists
+    cur.execute("PRAGMA table_info(history)")
+    columns = [column[1] for column in cur.fetchall()]
+
+    required_columns = {
+        "timestamp": "TEXT",
+        "input_text": "TEXT",
+        "result": "TEXT",
+        "risk": "TEXT",
+        "input_type": "TEXT"
+    }
+
+    for column, data_type in required_columns.items():
+        if column not in columns:
+            cur.execute(
+                f"ALTER TABLE history ADD COLUMN {column} {data_type}"
+            )
+
     conn.commit()
     conn.close()
 
-def save_history(text, result, score, input_type):
-    conn = sqlite3.connect(DB)
-    conn.execute(
-        "INSERT INTO history (timestamp,input_text,result,risk_score,input_type) VALUES (?,?,?,?,?)",
-        (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-         text, result, score, input_type)
-    )
+
+def save_history(input_text, result, risk, input_type):
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+
+        cur.execute("""
+            INSERT INTO history
+            (timestamp, input_text, result, risk, input_type)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            input_text,
+            result,
+            risk,
+            input_type
+        ))
+
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        st.error(f"History saving error: {e}")
+
+
+def get_history():
+    conn = get_connection()
+    cur = conn.cursor()
+
+    cur.execute("""
+        SELECT id, timestamp, input_text, result, risk, input_type
+        FROM history
+        ORDER BY id DESC
+    """)
+
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+def delete_history():
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM history")
     conn.commit()
     conn.close()
 
-def load_history():
-    conn = sqlite3.connect(DB)
-    df = __import__("pandas").read_sql_query(
-        "SELECT * FROM history ORDER BY id DESC", conn
-    )
-    conn.close()
-    return df
 
-init_db()
+initialize_database()
 
-# ---------------- AI MODEL ----------------
-training_texts = [
-    "Congratulations you won a prize claim now",
-    "You won lottery send bank details",
-    "Urgent account blocked verify password",
-    "Click here to claim free gift",
-    "Send OTP to receive money",
-    "Your account will be suspended immediately",
-    "Pay processing fee to get reward",
-    "Congratulations selected for cash prize",
-    "Verify your bank account immediately",
-    "Urgent payment required",
-    "Free recharge claim your offer",
-    "Send your card number and OTP",
-    "Your parcel is held pay fee",
-    "Investment guaranteed double your money",
-    "Click suspicious link to update KYC",
-    "Your debit card blocked call immediately",
-    "Claim your bonus now",
-    "You have won a free smartphone",
-    "Job offer pay registration fee",
-    "Share your UPI PIN to receive payment",
-    "Hello how are you",
-    "Good morning have a nice day",
-    "Meeting scheduled for tomorrow",
-    "Please send the assignment",
-    "I will call you later",
-    "Happy birthday have a wonderful day",
-    "Your order has been delivered",
-    "Thank you for your help",
-    "Let us meet this evening",
-    "The class starts at nine",
-    "Please check the document",
-    "Can you send me the notes",
-    "I reached home safely",
-    "Your appointment is confirmed",
-    "We are planning a trip",
-    "The weather is nice today",
-    "I am going to college",
-    "Please call me when free",
-    "Lunch is ready",
-    "See you tomorrow"
-]
 
-training_labels = [
-    1,1,1,1,1,1,1,1,1,1,
-    1,1,1,1,1,1,1,1,1,1,
-    0,0,0,0,0,0,0,0,0,0,
-    0,0,0,0,0,0,0,0,0,0
-]
+# =========================================================
+# VIRUSTOTAL API
+# =========================================================
 
-model = Pipeline([
-    ("tfidf", TfidfVectorizer(ngram_range=(1,2))),
-    ("classifier", LogisticRegression(max_iter=1000))
-])
-
-model.fit(training_texts, training_labels)
-
-# ---------------- DETECTION ----------------
-scam_keywords = [
-    "otp", "password", "verify", "blocked", "suspended",
-    "urgent", "winner", "won", "prize", "lottery",
-    "claim", "free gift", "cash prize", "bank details",
-    "upi pin", "processing fee", "double your money",
-    "click here", "immediately", "limited offer",
-    "account blocked", "kyc", "refund", "payment required",
-    "send otp", "card number", "investment guaranteed"
-]
-
-url_patterns = [
-    r"http://",
-    r"https://",
-    r"bit\.ly",
-    r"tinyurl",
-    r"t\.co/",
-    r"goo\.gl",
-    r"@",
-    r"\.xyz",
-    r"\.top",
-    r"\.click",
-    r"\.buzz",
-    r"\.tk",
-    r"\.ml",
-    r"\.ga",
-    r"\.gq",
-    r"\.cf"
-]
-
-def scan_text(text):
-    text_lower = text.lower()
-
-    probability = model.predict_proba([text])[0][1]
-    score = int(probability * 100)
-
-    keyword_matches = [
-        word for word in scam_keywords
-        if word in text_lower
-    ]
-
-    links = re.findall(
-        r"https?://[^\s]+|www\.[^\s]+",
-        text,
-        flags=re.IGNORECASE
-    )
-
-    suspicious_patterns = [
-        pattern for pattern in url_patterns
-        if re.search(pattern, text_lower)
-    ]
-
-    if keyword_matches:
-        score += min(len(keyword_matches) * 8, 30)
-
-    if suspicious_patterns:
-        score += min(len(suspicious_patterns) * 10, 20)
-
-    if links:
-        score += 10
-
-    score = min(score, 100)
-
-    if score >= 70:
-        result = "HIGH RISK"
-    elif score >= 40:
-        result = "SUSPICIOUS"
-    else:
-        result = "LOW RISK"
-
-    return score, result, keyword_matches, links
-
-# ---------------- VIRUSTOTAL ----------------
 def get_vt_key():
     try:
         return st.secrets["VIRUSTOTAL_API_KEY"]
     except Exception:
         return ""
 
-def vt_check(url):
+
+def virustotal_check(url):
     key = get_vt_key()
 
     if not key:
-        return {"error": "API KEY NOT CONFIGURED"}
+        return {
+            "status": "API KEY NOT CONFIGURED",
+            "message": "Configure your VirusTotal API key in Streamlit Secrets."
+        }
 
     headers = {"x-apikey": key}
 
     try:
-        url_id = base64.urlsafe_b64encode(
-            url.encode()
-        ).decode().strip("=")
-
-        response = requests.get(
-            f"https://www.virustotal.com/api/v3/urls/{url_id}",
+        # Submit URL
+        submit_response = requests.post(
+            "https://www.virustotal.com/api/v3/urls",
+            data={"url": url},
             headers=headers,
-            timeout=20
+            timeout=25
         )
 
-        if response.status_code == 404:
-            submit = requests.post(
-                "https://www.virustotal.com/api/v3/urls",
-                data={"url": url},
-                headers=headers,
-                timeout=20
-            )
-
-            if submit.status_code not in (200, 201):
-                return {"error": "URL submission failed"}
-
-            analysis_id = submit.json().get("data", {}).get("id")
-
+        if submit_response.status_code not in (200, 201):
             return {
-                "pending": True,
-                "analysis_id": analysis_id
+                "status": "API ERROR",
+                "message": f"VirusTotal returned HTTP {submit_response.status_code}"
             }
 
-        if response.status_code != 200:
-            return {"error": f"HTTP {response.status_code}"}
+        analysis_id = submit_response.json().get("data", {}).get("id")
 
-        stats = response.json().get("data", {}).get(
-            "attributes", {}
-        ).get("last_analysis_stats", {})
+        if not analysis_id:
+            return {
+                "status": "SCAN SUBMITTED",
+                "message": "The scan was submitted but an analysis ID was not received."
+            }
+
+        # Get analysis report
+        analysis_response = requests.get(
+            f"https://www.virustotal.com/api/v3/analyses/{analysis_id}",
+            headers=headers,
+            timeout=25
+        )
+
+        if analysis_response.status_code != 200:
+            return {
+                "status": "SCAN SUBMITTED",
+                "message": "URL submitted. Report is not available yet."
+            }
+
+        analysis_data = analysis_response.json()
+        stats = analysis_data.get("data", {}).get("attributes", {}).get(
+            "stats", {}
+        )
+
+        malicious = stats.get("malicious", 0)
+        suspicious = stats.get("suspicious", 0)
+        harmless = stats.get("harmless", 0)
+        undetected = stats.get("undetected", 0)
 
         return {
-            "malicious": stats.get("malicious", 0),
-            "suspicious": stats.get("suspicious", 0),
-            "harmless": stats.get("harmless", 0),
-            "undetected": stats.get("undetected", 0)
+            "status": "SUCCESS",
+            "malicious": malicious,
+            "suspicious": suspicious,
+            "harmless": harmless,
+            "undetected": undetected,
+            "analysis_id": analysis_id
         }
 
     except requests.exceptions.Timeout:
-        return {"error": "Request timed out"}
-
-    except requests.exceptions.ConnectionError:
-        return {"error": "Connection error"}
-
-    except Exception as e:
-        return {"error": str(e)}
-
-def vt_analysis(analysis_id):
-    key = get_vt_key()
-    if not key:
-        return {"error": "API KEY NOT CONFIGURED"}
-
-    try:
-        response = requests.get(
-            f"https://www.virustotal.com/api/v3/analyses/{analysis_id}",
-            headers={"x-apikey": key},
-            timeout=20
-        )
-
-        if response.status_code != 200:
-            return {"error": f"Analysis HTTP {response.status_code}"}
-
-        data = response.json().get("data", {}).get("attributes", {})
-        status = data.get("status")
-
-        if status != "completed":
-            return {"pending": True}
-
-        stats = data.get("stats", {})
-
         return {
-            "malicious": stats.get("malicious", 0),
-            "suspicious": stats.get("suspicious", 0),
-            "harmless": stats.get("harmless", 0),
-            "undetected": stats.get("undetected", 0)
+            "status": "CONNECTION ERROR",
+            "message": "VirusTotal connection timed out. Try again."
         }
 
-    except Exception:
-        return {"error": "Unable to retrieve analysis"}
+    except requests.exceptions.ConnectionError:
+        return {
+            "status": "CONNECTION ERROR",
+            "message": "Could not connect to VirusTotal. Check your internet."
+        }
 
-# ---------------- UI HEADER ----------------
+    except Exception as e:
+        return {
+            "status": "ERROR",
+            "message": str(e)
+        }
+
+
+# =========================================================
+# URL DETECTION
+# =========================================================
+
+def extract_urls(text):
+    pattern = r'https?://[^\s<>"\']+|www\.[^\s<>"\']+'
+    return re.findall(pattern, text, flags=re.IGNORECASE)
+
+
+def normalize_url(url):
+    url = url.strip().rstrip(".,!?;:)")
+
+    if url.lower().startswith("www."):
+        url = "https://" + url
+
+    return url
+
+
+def url_risk_check(url):
+    score = 0
+    reasons = []
+
+    url_lower = url.lower()
+
+    suspicious_words = [
+        "login", "verify", "verification", "account",
+        "update", "secure", "bank", "wallet",
+        "password", "otp", "free", "reward",
+        "prize", "claim", "gift", "urgent"
+    ]
+
+    for word in suspicious_words:
+        if word in url_lower:
+            score += 1
+            reasons.append(f"Suspicious keyword: {word}")
+
+    if "@" in url:
+        score += 3
+        reasons.append("URL contains @ symbol")
+
+    if len(url) > 100:
+        score += 1
+        reasons.append("Unusually long URL")
+
+    if url.count("-") >= 3:
+        score += 1
+        reasons.append("Multiple hyphens detected")
+
+    try:
+        parsed = urlparse(url)
+        domain = parsed.netloc.lower()
+
+        if not domain:
+            score += 3
+            reasons.append("Invalid or missing domain")
+
+        if re.match(r"^\d+\.\d+\.\d+\.\d+$", domain):
+            score += 3
+            reasons.append("URL uses an IP address")
+
+        if domain.endswith(".tk") or domain.endswith(".ml") or domain.endswith(".ga"):
+            score += 2
+            reasons.append("Unusual free domain")
+
+        if parsed.scheme != "https":
+            score += 1
+            reasons.append("URL does not use HTTPS")
+
+    except Exception:
+        score += 2
+        reasons.append("URL parsing issue")
+
+    if score >= 5:
+        risk = "HIGH RISK"
+    elif score >= 2:
+        risk = "SUSPICIOUS"
+    else:
+        risk = "LOW RISK"
+
+    return risk, score, reasons
+
+
+# =========================================================
+# MESSAGE DETECTION
+# =========================================================
+
+def detect_message(text):
+    text_lower = text.lower()
+
+    scam_keywords = [
+        "otp", "password", "bank account", "blocked",
+        "urgent", "click here", "verify account",
+        "won a prize", "lottery", "claim reward",
+        "send money", "payment", "upi",
+        "credit card", "debit card", "free gift",
+        "limited time", "suspended", "kyc",
+        "account will be blocked", "investment",
+        "double your money", "refund"
+    ]
+
+    detected = [word for word in scam_keywords if word in text_lower]
+
+    urls = extract_urls(text)
+
+    score = len(detected)
+
+    if urls:
+        score += 2
+
+    if any(word in text_lower for word in ["urgent", "immediately", "now"]):
+        score += 1
+
+    if any(word in text_lower for word in ["otp", "password", "send money"]):
+        score += 2
+
+    if score >= 5:
+        risk = "HIGH RISK"
+        result = "Potential Scam"
+    elif score >= 2:
+        risk = "SUSPICIOUS"
+        result = "Suspicious Message"
+    else:
+        risk = "LOW RISK"
+        result = "Likely Safe"
+
+    return result, risk, detected, urls
+
+
+# =========================================================
+# UI STYLING
+# =========================================================
+
 st.markdown("""
-<div style="text-align:center;padding:10px;">
-<h1 style="color:#60a5fa;font-size:42px;">
-🛡️ SCAMGUARD AI
-</h1>
-<p style="color:#cbd5e1;font-size:18px;">
-AI-Powered Scam Message & Fraud Link Detector
-</p>
-</div>
+<style>
+
+.stApp {
+    background-color: #0b1120;
+    color: #f8fafc;
+}
+
+.block-container {
+    padding-top: 1.5rem;
+    padding-bottom: 2rem;
+    max-width: 1200px;
+}
+
+h1, h2, h3, h4, p, label, li {
+    color: #f8fafc !important;
+}
+
+.main-title {
+    text-align: center;
+    color: #38bdf8 !important;
+    font-size: 42px;
+    font-weight: 900;
+}
+
+.subtitle {
+    text-align: center;
+    color: #cbd5e1 !important;
+    font-size: 17px;
+}
+
+.section-title {
+    font-size: 24px;
+    font-weight: bold;
+    color: #60a5fa !important;
+}
+
+div[data-testid="stMetric"] {
+    background: #172033;
+    border: 1px solid #334155;
+    padding: 18px;
+    border-radius: 15px;
+}
+
+div[data-testid="stMetricLabel"] {
+    color: #e2e8f0 !important;
+}
+
+div[data-testid="stMetricValue"] {
+    color: #38bdf8 !important;
+}
+
+.stTextArea textarea {
+    background-color: #172033 !important;
+    color: #ffffff !important;
+    border: 1px solid #64748b !important;
+    font-size: 17px !important;
+}
+
+.stTextInput input {
+    background-color: #172033 !important;
+    color: #ffffff !important;
+    font-size: 17px !important;
+}
+
+.stButton button {
+    background: linear-gradient(90deg, #2563eb, #06b6d4);
+    color: white !important;
+    border-radius: 10px;
+    border: none;
+    font-weight: bold;
+    min-height: 45px;
+}
+
+.stButton button:hover {
+    background: linear-gradient(90deg, #1d4ed8, #0891b2);
+}
+
+.result-card {
+    padding: 22px;
+    border-radius: 16px;
+    background: #172033;
+    border: 1px solid #334155;
+    margin-top: 10px;
+}
+
+.safe {
+    color: #22c55e !important;
+    font-size: 26px;
+    font-weight: bold;
+}
+
+.warning {
+    color: #facc15 !important;
+    font-size: 26px;
+    font-weight: bold;
+}
+
+.danger {
+    color: #f87171 !important;
+    font-size: 26px;
+    font-weight: bold;
+}
+
+.small-text {
+    color: #cbd5e1 !important;
+    font-size: 15px;
+}
+
+hr {
+    border-color: #334155;
+}
+
+</style>
 """, unsafe_allow_html=True)
 
-st.divider()
 
-# ---------------- SIDEBAR ----------------
-st.sidebar.markdown("# 🛡️ SCAMGUARD AI")
-st.sidebar.caption("Smart Scam & Fraud Detection")
+# =========================================================
+# HEADER
+# =========================================================
 
-page = st.sidebar.radio(
-    "Navigation",
-    ["Scanner", "Dashboard", "History", "About"]
+st.markdown(
+    '<div class="main-title">🛡️ SCAMGUARD AI</div>',
+    unsafe_allow_html=True
 )
 
-st.sidebar.divider()
-st.sidebar.caption("Stay alert. Stay protected.")
+st.markdown(
+    '<div class="subtitle">'
+    'AI-Powered Scam Message & Fraud Link Detection'
+    '</div>',
+    unsafe_allow_html=True
+)
 
-# ---------------- SCANNER ----------------
-if page == "Scanner":
+st.markdown("---")
 
-    st.markdown("## 🔍 Scam Message & Link Scanner")
 
-    st.write(
-        "Analyze suspicious messages, URLs and possible fraud attempts."
+# =========================================================
+# SIDEBAR
+# =========================================================
+
+st.sidebar.markdown("## 🛡️ SCAMGUARD AI")
+st.sidebar.markdown("### Navigation")
+
+page = st.sidebar.radio(
+    "Select Page",
+    [
+        "Home",
+        "Message Detection",
+        "URL Detection",
+        "History",
+        "About"
+    ]
+)
+
+st.sidebar.markdown("---")
+st.sidebar.info(
+    "Stay alert. Never share OTPs, passwords or banking details."
+)
+
+
+# =========================================================
+# HOME
+# =========================================================
+
+if page == "Home":
+
+    st.markdown("## 🏠 Dashboard")
+
+    rows = get_history()
+
+    total = len(rows)
+    high = sum(1 for r in rows if r[4] == "HIGH RISK")
+    suspicious = sum(1 for r in rows if r[4] == "SUSPICIOUS")
+    low = sum(1 for r in rows if r[4] == "LOW RISK")
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric("Total Scans", total)
+    c2.metric("High Risk", high)
+    c3.metric("Suspicious", suspicious)
+    c4.metric("Low Risk", low)
+
+    st.markdown("---")
+
+    st.markdown("## 🔍 What can SCAMGUARD AI do?")
+
+    c1, c2 = st.columns(2)
+
+    with c1:
+        st.markdown("""
+        ### 📩 Message Analysis
+
+        Detect suspicious words and scam patterns
+        in SMS, WhatsApp messages and other text.
+        """)
+
+    with c2:
+        st.markdown("""
+        ### 🔗 Fraud Link Detection
+
+        Analyse URLs and check them using
+        VirusTotal when API access is configured.
+        """)
+
+    st.markdown("---")
+
+    st.warning(
+        "This tool is an educational prototype. "
+        "A LOW RISK result does not guarantee that a message or URL is safe."
     )
+
+
+# =========================================================
+# MESSAGE DETECTION
+# =========================================================
+
+elif page == "Message Detection":
+
+    st.markdown("## 📩 Scam Message Detection")
 
     text_input = st.text_area(
-        "Paste your message or link here",
-        placeholder="Example: Your bank account is blocked. Click https://fake-bank-login-example.com immediately...",
-        height=180
+        "Paste your SMS / WhatsApp message here:",
+        height=180,
+        placeholder="Example: Your bank account will be blocked. Click here to verify..."
     )
 
-    if st.button("🚀 ANALYZE NOW", use_container_width=True):
+    if st.button("🔍 Analyse Message", use_container_width=True):
 
         if not text_input.strip():
-            st.warning("Please enter a message or URL.")
+            st.warning("Please enter a message.")
         else:
-
-            score, result, matches, links = scan_text(text_input)
+            result, risk, detected, urls = detect_message(text_input)
 
             save_history(
                 text_input,
                 result,
-                score,
-                "URL" if links else "Message"
+                risk,
+                "Message"
             )
 
-            st.session_state["last_scan"] = {
-                "text": text_input,
-                "score": score,
-                "result": result,
-                "matches": matches,
-                "links": links
-            }
+            st.markdown("---")
+            st.markdown("## 📊 Analysis Result")
 
-    if "last_scan" in st.session_state:
+            if risk == "HIGH RISK":
+                st.markdown(
+                    f'<div class="result-card"><div class="danger">'
+                    f'🚨 {result}</div></div>',
+                    unsafe_allow_html=True
+                )
 
-        scan = st.session_state["last_scan"]
+            elif risk == "SUSPICIOUS":
+                st.markdown(
+                    f'<div class="result-card"><div class="warning">'
+                    f'⚠️ {result}</div></div>',
+                    unsafe_allow_html=True
+                )
 
-        st.divider()
-        st.markdown("## 📊 Detection Result")
+            else:
+                st.markdown(
+                    f'<div class="result-card"><div class="safe">'
+                    f'✅ {result}</div></div>',
+                    unsafe_allow_html=True
+                )
 
-        col1, col2, col3 = st.columns(3)
+            st.markdown(f"### Risk Level: **{risk}**")
 
-        col1.metric("Risk Score", f"{scan['score']} / 100")
-        col2.metric("Classification", scan["result"])
-        col3.metric("Detected Keywords", len(scan["matches"]))
+            if detected:
+                st.markdown("### ⚠️ Suspicious Patterns")
+                for item in detected:
+                    st.write(f"• {item}")
+            else:
+                st.info("No matching scam keywords were detected.")
 
-        if scan["result"] == "HIGH RISK":
-            st.error("🚨 High risk indicators detected. Be careful!")
-        elif scan["result"] == "SUSPICIOUS":
-            st.warning("⚠️ This content appears suspicious.")
+            if urls:
+                st.markdown("### 🔗 Links Found")
+                for url in urls:
+                    st.code(url)
+
+            st.markdown("---")
+            st.markdown("### 💡 Safety Advice")
+
+            if risk == "HIGH RISK":
+                st.error(
+                    "Do not share OTPs, passwords or banking details. "
+                    "Avoid clicking links and verify through official sources."
+                )
+            elif risk == "SUSPICIOUS":
+                st.warning(
+                    "Verify the sender and message using an official source "
+                    "before taking any action."
+                )
+            else:
+                st.success(
+                    "No strong scam patterns were found. "
+                    "Still verify the sender before trusting the message."
+                )
+
+
+# =========================================================
+# URL DETECTION
+# =========================================================
+
+elif page == "URL Detection":
+
+    st.markdown("## 🔗 Fraud Link Detection")
+
+    url_input = st.text_input(
+        "Enter website URL:",
+        placeholder="https://example.com"
+    )
+
+    if st.button("🛡️ Analyse URL", use_container_width=True):
+
+        if not url_input.strip():
+            st.warning("Please enter a URL.")
         else:
-            st.success("✅ Low risk indicators detected.")
 
-        st.markdown("### 🔑 Suspicious Keywords")
+            url = normalize_url(url_input)
 
-        if scan["matches"]:
-            st.write(", ".join(scan["matches"]))
-        else:
-            st.write("No matching keywords detected.")
+            if not re.match(r"^https?://", url, re.IGNORECASE):
+                st.error("Please enter a valid HTTP or HTTPS URL.")
+            else:
 
-        st.markdown("### 🔗 Detected URLs")
+                risk, score, reasons = url_risk_check(url)
 
-        if scan["links"]:
-            for link in scan["links"]:
-                st.code(link)
-        else:
-            st.write("No URLs detected in this message.")
+                save_history(
+                    url,
+                    "URL Analysis",
+                    risk,
+                    "URL"
+                )
 
-        # -------- VIRUSTOTAL --------
-        st.divider()
-        st.markdown("## 🛡️ VirusTotal Report")
+                st.markdown("---")
+                st.markdown("## 📊 URL Analysis Result")
 
-        if scan["links"]:
-
-            selected_url = scan["links"][0].strip().rstrip(".,;!?)")
-
-            st.markdown(
-                f"""
-                <div class="scam-card">
-                <p style="font-size:17px;color:#ffffff;">
-                <b>Scanned URL:</b>
-                </p>
-                <p style="color:#93c5fd;word-wrap:break-word;">
-                {selected_url}
-                </p>
-                </div>
-                """,
-                unsafe_allow_html=True
-            )
-
-            if st.button("🔎 Check VirusTotal", use_container_width=True):
-
-                if not get_vt_key():
-                    st.error("API KEY NOT CONFIGURED")
+                if risk == "HIGH RISK":
+                    st.markdown(
+                        '<div class="danger">🚨 HIGH RISK</div>',
+                        unsafe_allow_html=True
+                    )
+                elif risk == "SUSPICIOUS":
+                    st.markdown(
+                        '<div class="warning">⚠️ SUSPICIOUS</div>',
+                        unsafe_allow_html=True
+                    )
                 else:
-                    with st.spinner("Checking VirusTotal..."):
-                        vt_data = vt_check(selected_url)
+                    st.markdown(
+                        '<div class="safe">✅ LOW RISK</div>',
+                        unsafe_allow_html=True
+                    )
 
-                    st.session_state["vt_result"] = vt_data
-                    st.session_state["vt_url"] = selected_url
+                st.markdown("### 🔍 Local URL Analysis")
 
-            if (
-                "vt_result" in st.session_state
-                and st.session_state.get("vt_url") == selected_url
-            ):
+                st.write(f"**Risk Level:** {risk}")
+                st.write(f"**Risk Score:** {score}")
 
-                vt_data = st.session_state["vt_result"]
-
-                if "error" in vt_data:
-                    st.error(vt_data["error"])
-
-                elif vt_data.get("pending"):
-
-                    st.info("URL submitted. Analysis is processing.")
-
-                    if vt_data.get("analysis_id"):
-
-                        if st.button("🔄 Refresh VirusTotal Analysis"):
-                            refreshed = vt_analysis(
-                                vt_data["analysis_id"]
-                            )
-                            st.session_state["vt_result"] = refreshed
-                            st.rerun()
-
-                    else:
-                        st.caption(
-                            "Please check the URL again after a few moments."
-                        )
-
+                if reasons:
+                    st.markdown("### ⚠️ Detected Indicators")
+                    for reason in reasons:
+                        st.write(f"• {reason}")
                 else:
+                    st.info("No basic URL warning patterns were detected.")
 
-                    malicious = vt_data.get("malicious", 0)
-                    suspicious = vt_data.get("suspicious", 0)
-                    harmless = vt_data.get("harmless", 0)
-                    undetected = vt_data.get("undetected", 0)
+                st.markdown("---")
+                st.markdown("## 🛡️ VirusTotal Report")
 
-                    st.markdown("### Security Detection Summary")
+                with st.spinner("Checking VirusTotal..."):
+
+                    vt = virustotal_check(url)
+
+                if vt["status"] == "SUCCESS":
 
                     c1, c2, c3, c4 = st.columns(4)
 
-                    with c1:
-                        st.markdown(
-                            f"""
-                            <div class="vt-card red-card">
-                            <h2>{malicious}</h2>
-                            <p>🔴 Malicious</p>
-                            </div>
-                            """,
-                            unsafe_allow_html=True
-                        )
+                    c1.metric("Malicious", vt["malicious"])
+                    c2.metric("Suspicious", vt["suspicious"])
+                    c3.metric("Harmless", vt["harmless"])
+                    c4.metric("Undetected", vt["undetected"])
 
-                    with c2:
-                        st.markdown(
-                            f"""
-                            <div class="vt-card orange-card">
-                            <h2>{suspicious}</h2>
-                            <p>🟠 Suspicious</p>
-                            </div>
-                            """,
-                            unsafe_allow_html=True
-                        )
-
-                    with c3:
-                        st.markdown(
-                            f"""
-                            <div class="vt-card green-card">
-                            <h2>{harmless}</h2>
-                            <p>🟢 Harmless</p>
-                            </div>
-                            """,
-                            unsafe_allow_html=True
-                        )
-
-                    with c4:
-                        st.markdown(
-                            f"""
-                            <div class="vt-card blue-card">
-                            <h2>{undetected}</h2>
-                            <p>🔵 Undetected</p>
-                            </div>
-                            """,
-                            unsafe_allow_html=True
-                        )
-
-                    st.markdown("### 📌 Report Interpretation")
-
-                    if malicious > 0:
+                    if vt["malicious"] > 0:
                         st.error(
-                            f"{malicious} security engines flagged this URL as malicious."
+                            "🚨 VirusTotal detected malicious engines. "
+                            "Do not open this URL."
                         )
-
-                    elif suspicious > 0:
+                    elif vt["suspicious"] > 0:
                         st.warning(
-                            f"{suspicious} engines marked this URL suspicious."
+                            "⚠️ VirusTotal reports suspicious detections."
                         )
-
-                    elif harmless > 0:
-                        st.success(
-                            "No malicious detections reported in the returned results."
-                        )
-
                     else:
-                        st.info(
-                            "No conclusive detection information available."
+                        st.success(
+                            "No malicious detections were returned "
+                            "in this analysis."
                         )
 
-                    st.caption(
-                        "VirusTotal results reflect participating security engines "
-                        "and are not a guarantee of safety."
+                elif vt["status"] == "API KEY NOT CONFIGURED":
+                    st.warning(
+                        "API KEY NOT CONFIGURED. "
+                        "Add your VirusTotal API key in Streamlit Secrets."
                     )
 
-        else:
-            st.info(
-                "No URL detected. VirusTotal URL checking is available "
-                "when a link is present."
-            )
+                else:
+                    st.warning(vt.get("status", "Unknown status"))
+                    st.write(vt.get("message", ""))
 
-        # -------- SAFETY --------
-        st.divider()
+                st.markdown("---")
+                st.markdown("### 💡 Safety Advice")
 
-        st.markdown("""
-        <div class="scam-card">
-        <h3>💡 Safety Advice</h3>
-        <p>
-        Avoid clicking unknown links, sharing OTPs, passwords or making payments.
-        Verify information through official sources.
-        </p>
-        <p>
-        SCAMGUARD AI is an educational prototype.
-        It cannot guarantee detection of every scam.
-        </p>
-        </div>
-        """, unsafe_allow_html=True)
+                st.warning(
+                    "Never enter passwords, OTPs or banking information "
+                    "on an unverified website. A clean report does not "
+                    "guarantee that a link is safe."
+                )
 
-# ---------------- DASHBOARD ----------------
-elif page == "Dashboard":
 
-    st.markdown("## 📈 Overall Statistics")
+# =========================================================
+# HISTORY
+# =========================================================
 
-    df = load_history()
-
-    if df.empty:
-        st.info("No scan records available yet.")
-    else:
-
-        col1, col2, col3, col4 = st.columns(4)
-
-        col1.metric("Total Scans", len(df))
-        col2.metric(
-            "High Risk",
-            int((df["result"] == "HIGH RISK").sum())
-        )
-        col3.metric(
-            "Suspicious",
-            int((df["result"] == "SUSPICIOUS").sum())
-        )
-        col4.metric(
-            "Low Risk",
-            int((df["result"] == "LOW RISK").sum())
-        )
-
-        st.markdown("### 📊 Risk Distribution")
-
-        counts = df["result"].value_counts()
-
-        st.bar_chart(counts)
-
-        st.markdown("### 🕒 Recent Scans")
-
-        st.dataframe(
-            df.head(20),
-            use_container_width=True,
-            hide_index=True
-        )
-
-# ---------------- HISTORY ----------------
 elif page == "History":
 
     st.markdown("## 📜 Scan History")
 
-    df = load_history()
+    rows = get_history()
 
-    if df.empty:
-        st.info("History is empty.")
+    if not rows:
+        st.info("No scan history available.")
     else:
 
-        search_term = st.text_input("🔎 Search history")
+        c1, c2 = st.columns(2)
 
-        if search_term:
-            df = df[
-                df["input_text"].str.contains(
-                    search_term,
-                    case=False,
-                    na=False
-                )
-            ]
+        c1.metric("Total Records", len(rows))
 
-        st.dataframe(
-            df,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        csv_data = df.to_csv(index=False).encode("utf-8")
-
-        st.download_button(
-            "📥 Download History CSV",
-            data=csv_data,
-            file_name="scamguard_history.csv",
-            mime="text/csv",
-            use_container_width=True
-        )
-
-        if st.button("🗑️ Clear All History"):
-
-            conn = sqlite3.connect(DB)
-            conn.execute("DELETE FROM history")
-            conn.commit()
-            conn.close()
-
+        if c2.button("🗑️ Clear History"):
+            delete_history()
             st.success("History cleared.")
             st.rerun()
 
-# ---------------- ABOUT ----------------
+        st.markdown("---")
+
+        for row in rows:
+
+            record_id, timestamp, input_text, result, risk, input_type = row
+
+            if risk == "HIGH RISK":
+                icon = "🚨"
+            elif risk == "SUSPICIOUS":
+                icon = "⚠️"
+            else:
+                icon = "✅"
+
+            with st.expander(
+                f"{icon} {input_type} | {risk} | {timestamp}"
+            ):
+
+                st.markdown(f"**Input:** {input_text}")
+                st.markdown(f"**Result:** {result}")
+                st.markdown(f"**Risk:** {risk}")
+                st.markdown(f"**Type:** {input_type}")
+
+
+# =========================================================
+# ABOUT
+# =========================================================
+
 elif page == "About":
 
     st.markdown("## ℹ️ About SCAMGUARD AI")
 
     st.markdown("""
-    <div class="scam-card">
-    <h3>🛡️ SCAMGUARD AI</h3>
+    SCAMGUARD AI is a web application designed to help users
+    identify potentially fraudulent messages and suspicious URLs.
 
-    <p>
-    SCAMGUARD AI is a web-based scam message and fraud link detection
-    prototype built using Python and Streamlit.
-    </p>
+    ### Features
 
-    <h4>Features</h4>
+    - Scam message pattern detection
+    - Suspicious URL analysis
+    - VirusTotal integration
+    - Risk classification
+    - Scan history
+    - Dashboard statistics
+    - Safety advice
 
-    <ul>
-    <li>AI-based message classification</li>
-    <li>Suspicious keyword detection</li>
-    <li>URL detection</li>
-    <li>VirusTotal security report integration</li>
-    <li>Risk score estimation</li>
-    <li>Scan history</li>
-    <li>Dashboard statistics</li>
-    <li>CSV export</li>
-    </ul>
+    ### Technology Stack
 
-    <h4>Technology Stack</h4>
+    - Python
+    - Streamlit
+    - SQLite
+    - Requests
+    - VirusTotal API
 
-    <p>
-    Python, Streamlit, Scikit-learn, SQLite,
-    Requests, VirusTotal API
-    </p>
+    ### Disclaimer
 
-    <p>
-    This project is an educational prototype.
-    Predictions should not be treated as a guarantee of security.
-    </p>
-    </div>
-    """, unsafe_allow_html=True)
+    SCAMGUARD AI is an educational prototype.
 
-st.sidebar.caption("SCAMGUARD AI | Security Awareness Prototype")
+    It cannot guarantee detection of every scam or malicious website.
+    Always verify information using official sources.
+    """)
+
+st.markdown("---")
+
+st.markdown(
+    '<div class="subtitle">'
+    '🛡️ SCAMGUARD AI | Stay Safe Online'
+    '</div>',
+    unsafe_allow_html=True
+)
